@@ -28,7 +28,7 @@ __name__ = "Archiver"
 __description__ = ("[EN]: Automatic chat archiver: archive bots, channels, groups and more.\n\n"
                    "[RU]: Автоматический архиватор: архивируйте ботов, каналы, группы и другое.")
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 __icon__ = "MaxExteraPluginsStickers/31"
 __min_version__ = "12.10.6"
 __app_version__ = ">=12.1.1"
