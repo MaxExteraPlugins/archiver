@@ -28,7 +28,7 @@ __name__ = "Archiver"
 __description__ = ("[EN]: Automatic chat archiver: archive bots, channels, groups and more.\n\n"
                    "[RU]: Автоматический архиватор: архивируйте ботов, каналы, группы и другое.")
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "1.2.4"
+__version__ = "1.2.6"
 __icon__ = "MaxExteraPluginsStickers/31"
 __min_version__ = "12.10.6"
 __app_version__ = ">=12.1.1"
@@ -346,7 +346,8 @@ def _get_account_exceptions(plugin, account: int) -> set:
 def _save_account_exceptions(plugin, account: int, exceptions: set):
     k = _acc_key(SETTING_EXCEPTIONS, account)
     ids = sorted(list(exceptions))
-    plugin.set_setting(k, json.dumps(ids))
+    plugin.set_setting(k, json.dumps(ids), reload_settings=True)
+    _invalidate_archiver_cache(account)
 
 
 def _get_dialog_type(did, mc):
@@ -384,13 +385,13 @@ def _get_dialog_info(did, mc):
                     icon = "msg_bot"
                     subtext = L.g("type_bot")
                 else:
-                    icon = "msg_user"
+                    icon = "msg_contacts"
                     subtext = L.g("type_user")
                 if user.username:
                     subtext = "@%s • %s" % (user.username, subtext)
             else:
                 title = "ID: %d" % did
-                icon = "msg_user"
+                icon = "msg_contacts"
                 subtext = L.g("type_user")
         else:
             chat = mc.getChat(jlong(-did))
@@ -434,56 +435,77 @@ def _get_selected_types(plugin, account: int):
     return types
 
 
+_selected_types_cache = {}
+_exceptions_cache = {}
+
+
+def _invalidate_archiver_cache(account=None):
+    if account is None:
+        _selected_types_cache.clear()
+        _exceptions_cache.clear()
+    else:
+        acc = int(account)
+        _selected_types_cache.pop(acc, None)
+        _exceptions_cache.pop(acc, None)
+
+
 def _archive_dialogs(dialog_ids, account, mc, plugin):
     if not dialog_ids:
         return 0
 
     try:
-        req = TLRPC.TL_folders_editPeerFolders()
-        req.folder_peers = ArrayList()
-
-        for did in dialog_ids:
-            try:
-                peer = mc.getInputPeer(jlong(did))
-                if peer is None:
-                    plugin.log("archiver[acc=%d]: inputPeer is None for %d" % (account, did))
-                    continue
-
-                dialog = mc.dialogs_dict.get(jlong(did))
-                if dialog is not None:
-                    dialog.folder_id = 1
-
-                folder_peer = TLRPC.TL_inputFolderPeer()
-                folder_peer.folder_id = 1
-                folder_peer.peer = peer
-                req.folder_peers.add(folder_peer)
-                plugin.log("archiver[acc=%d]: added %d to request" % (account, did))
-            except Exception as e:
-                plugin.log("archiver[acc=%d]: error building peer for %d: %s" % (account, did, repr(e)))
-
-        if req.folder_peers.size() == 0:
-            plugin.log("archiver[acc=%d]: no peers to archive" % account)
+        unique_ids = list(dict.fromkeys(int(d) for d in dialog_ids if d))
+        if not unique_ids:
             return 0
+        acc = int(account)
+        total_sent = 0
+        archived_dids = []
 
-        count = req.folder_peers.size()
-        plugin.log("archiver[acc=%d]: sending TL_folders_editPeerFolders with %d peers" % (account, count))
+        # Chunk by 80 peers per RPC to avoid server limits
+        for start in range(0, len(unique_ids), 80):
+            batch = unique_ids[start:start + 80]
+            req = TLRPC.TL_folders_editPeerFolders()
+            req.folder_peers = ArrayList()
 
-        cb = RequestCallback(lambda r, e: plugin.log(
-            "archiver[acc=%d]: server response err=%s" % (account, repr(e))))
+            for did in batch:
+                try:
+                    peer = mc.getInputPeer(jlong(did))
+                    if peer is None:
+                        continue
+                    folder_peer = TLRPC.TL_inputFolderPeer()
+                    folder_peer.folder_id = 1
+                    folder_peer.peer = peer
+                    req.folder_peers.add(folder_peer)
+                    archived_dids.append(did)
+                except Exception as e:
+                    plugin.log("archiver[acc=%d]: error building peer for %d: %s" % (acc, did, repr(e)))
 
-        try:
-            ConnectionsManager.getInstance(int(account)).sendRequest(req, cb)
-        except Exception:
-            send_request(req, cb)
+            if req.folder_peers.size() == 0:
+                continue
 
-        try:
-            NotificationCenter.getInstance(int(account)).postNotificationName(
-                NotificationCenter.dialogsNeedReload
-            )
-        except Exception:
-            pass
+            total_sent += req.folder_peers.size()
+            cb = RequestCallback(lambda r, e: plugin.log(
+                "archiver[acc=%d]: server response err=%s" % (acc, repr(e))), acc)
+            try:
+                ConnectionsManager.getInstance(acc).sendRequest(req, cb)
+            except Exception:
+                send_request(req, cb, account=acc)
 
-        return count
+        if archived_dids:
+            def _ui_update():
+                try:
+                    for did in archived_dids:
+                        dialog = mc.dialogs_dict.get(jlong(did))
+                        if dialog is not None:
+                            dialog.folder_id = 1
+                    NotificationCenter.getInstance(acc).postNotificationName(
+                        NotificationCenter.dialogsNeedReload
+                    )
+                except Exception:
+                    pass
+            run_on_ui_thread(_ui_update)
+
+        return total_sent
     except Exception as e:
         plugin.log("archiver[acc=%d]: _archive_dialogs exception: %s" % (account, repr(e)))
         return 0
@@ -502,44 +524,42 @@ def _run_archive(plugin, account=None):
                 plugin.log("archiver[acc=%d]: MessagesController is None" % account)
                 return
 
-            selected = _get_selected_types(plugin, account)
-            plugin.log("archiver[acc=%d]: selected types = %s" % (account, repr(selected)))
+            selected = set(_get_selected_types(plugin, account))
+            _selected_types_cache[account] = selected
             if not selected:
                 return
 
-            exceptions = _get_account_exceptions(plugin, account)
-            plugin.log("archiver[acc=%d]: exceptions count = %d" % (account, len(exceptions)))
+            exceptions = set(_get_account_exceptions(plugin, account))
+            _exceptions_cache[account] = exceptions
 
-            dialogs = mc.dialogs_dict
-            plugin.log("archiver[acc=%d]: dialogs_dict size = %d" % (account, dialogs.size()))
+            # Snapshot dialogs_dict safely on UI thread (LongSparseArray is not thread-safe)
             to_archive = []
-
-            for i in range(dialogs.size()):
-                did = int(dialogs.keyAt(i))
-                if did == 0 or did in exceptions:
-                    continue
-
-                dialog = dialogs.get(jlong(did))
-                if dialog is None:
-                    continue
-
-                if int(getattr(dialog, "folder_id", 0)) == 1:
-                    continue
-
-                dtype = _get_dialog_type(did, mc)
-                if dtype in selected:
-                    to_archive.append(did)
-
-            plugin.log("archiver[acc=%d]: found %d dialogs to archive" % (account, len(to_archive)))
+            done_ev = threading.Event()
+            def _scan_ui():
+                try:
+                    dialogs = mc.dialogs_dict
+                    for i in range(dialogs.size()):
+                        did = int(dialogs.keyAt(i))
+                        if did == 0 or did in exceptions:
+                            continue
+                        dialog = dialogs.get(jlong(did))
+                        if dialog is None:
+                            continue
+                        if int(getattr(dialog, "folder_id", 0)) == 1:
+                            continue
+                        if _get_dialog_type(did, mc) in selected:
+                            to_archive.append(did)
+                except Exception as ex:
+                    plugin.log("archiver[acc=%d]: scan_ui error: %s" % (account, repr(ex)))
+                finally:
+                    done_ev.set()
+            run_on_ui_thread(_scan_ui)
+            done_ev.wait(timeout=5.0)
 
             if to_archive:
                 archived = _archive_dialogs(to_archive, account, mc, plugin)
                 final_count = archived
-
-                def show_result():
-                    BulletinHelper.show_info(L.g("archived_result", final_count))
-
-                run_on_ui_thread(show_result)
+                run_on_ui_thread(lambda: BulletinHelper.show_info(L.g("archived_result", final_count)))
             else:
                 run_on_ui_thread(lambda: BulletinHelper.show_info(L.g("no_chats_to_archive")))
 
@@ -548,6 +568,7 @@ def _run_archive(plugin, account=None):
 
 
 def _on_switch_changed(plugin, key, value, account):
+    _invalidate_archiver_cache(account)
     plugin.log("archiver[acc=%d]: on_change key=%s value=%s" % (account, key, repr(value)))
     if value:
         threading.Thread(target=_run_archive, args=(plugin, account), daemon=True).start()
@@ -760,43 +781,55 @@ class _NewDialogHook(MethodHook):
             if mc is None:
                 return
 
-            selected = _get_selected_types(plugin, account)
+            selected = _selected_types_cache.get(account)
+            if selected is None:
+                selected = set(_get_selected_types(plugin, account))
+                _selected_types_cache[account] = selected
             if not selected:
                 return
 
-            messages = param.args[1] if len(param.args) > 1 else None
-            if messages is None:
-                return
+            exceptions = _exceptions_cache.get(account)
+            if exceptions is None:
+                exceptions = set(_get_account_exceptions(plugin, account))
+                _exceptions_cache[account] = exceptions
 
-            exceptions = _get_account_exceptions(plugin, account)
-            dialog_ids_to_archive = []
-
-            for i in range(messages.size()):
-                msg_obj = messages.get(i)
-                if msg_obj is None:
-                    continue
-
+            # Fast path: updateInterfaceWithMessages(long dialogId, ArrayList<MessageObject>, int)
+            did_arg = 0
+            if param.args and len(param.args) > 0 and param.args[0] is not None:
                 try:
-                    did = int(msg_obj.getDialogId())
+                    did_arg = int(param.args[0])
                 except Exception:
-                    continue
+                    did_arg = 0
 
+            seen_dids = set()
+            if did_arg != 0:
+                seen_dids.add(did_arg)
+            else:
+                messages = param.args[1] if param.args and len(param.args) > 1 else None
+                if messages is None:
+                    return
+                for i in range(messages.size()):
+                    msg_obj = messages.get(i)
+                    if msg_obj is None:
+                        continue
+                    try:
+                        d = int(msg_obj.getDialogId())
+                        if d != 0:
+                            seen_dids.add(d)
+                    except Exception:
+                        continue
+
+            dialog_ids_to_archive = []
+            for did in seen_dids:
                 if did == 0 or did in exceptions:
                     continue
-
                 dialog = mc.dialogs_dict.get(jlong(did))
-                if dialog is None:
+                if dialog is None or int(getattr(dialog, "folder_id", 0)) == 1:
                     continue
-
-                if int(getattr(dialog, "folder_id", 0)) == 1:
-                    continue
-
-                dtype = _get_dialog_type(did, mc)
-                if dtype in selected:
+                if _get_dialog_type(did, mc) in selected:
                     dialog_ids_to_archive.append(did)
 
             if dialog_ids_to_archive:
-                plugin.log("archiver[acc=%d]: auto-archiving %d new dialogs" % (account, len(dialog_ids_to_archive)))
                 _archive_dialogs(dialog_ids_to_archive, account, mc, plugin)
 
         except Exception as e:
@@ -880,12 +913,27 @@ class AuthorChannelHelper:
 
     def on_event(self, event_type):
         try:
+            if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                return
             name = str(event_type).upper()
             if name.endswith("START") or name.endswith("RESUME"):
-                if self.is_subscribed() and not self.plugin.get_setting("was_subscribed", False):
-                    self.plugin.set_setting("was_subscribed", True)
-                    self._dismiss_active_dialog()
-                    self._notify_subscribed()
+                def _bg_check():
+                    try:
+                        if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                            return
+                        if self.is_subscribed():
+                            def _ui_done():
+                                if self._stopped:
+                                    return
+                                self.plugin.set_setting("was_subscribed", True)
+                                self._dismiss_active_dialog()
+                                self._notify_subscribed()
+                            from android_utils import run_on_ui_thread
+                            run_on_ui_thread(_ui_done)
+                    except Exception:
+                        pass
+                from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+                run_on_queue(_bg_check, EXTERNAL_NETWORK_QUEUE)
         except Exception:
             pass
 
@@ -910,19 +958,28 @@ class AuthorChannelHelper:
     def _load_remote_links_async(self):
         def worker():
             try:
-                import urllib.request, json
+                if self._stopped:
+                    return
+                import time, urllib.request, json
+                now = int(time.time())
+                last_ts = int(self.plugin.get_setting("remote_links_cache_ts", 0) or 0)
+                if now - last_ts < 21600 and self.plugin.get_setting("remote_links_cache", None):
+                    if not int(self.plugin.get_setting("resolved_channel_id", 0) or 0):
+                        links = self._get_links()
+                        self._resolve_channel_in_telegram(links.get("channel_username", "MaxExteraPlugins"))
+                    return
                 req = urllib.request.Request(self.CONFIG_URL, headers={"User-Agent": "MaxExteraPlugins"})
                 with urllib.request.urlopen(req, timeout=4) as resp:
-                    if resp.status == 200:
+                    if resp.status == 200 and not self._stopped:
                         data = json.loads(resp.read().decode("utf-8"))
                         if isinstance(data, dict):
                             self.plugin.set_setting("remote_links_cache", json.dumps(data))
+                            self.plugin.set_setting("remote_links_cache_ts", now)
                             self._resolve_channel_in_telegram(data.get("channel_username", "MaxExteraPlugins"))
             except Exception:
                 pass
-        import threading
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(worker, EXTERNAL_NETWORK_QUEUE)
 
     def _open_url(self, url: str, view=None):
         try:
@@ -945,30 +1002,34 @@ class AuthorChannelHelper:
     def _resolve_channel_in_telegram(self, username: str):
         try:
             from org.telegram.messenger import UserConfig, MessagesController
-            from org.telegram.tgnet import TLRPC, ConnectionsManager, RequestDelegate
-            clean_user = username.lstrip("@")
+            from org.telegram.tgnet import TLRPC, ConnectionsManager
+            from client_utils import RequestCallback
+            clean_user = str(username or "").lstrip("@")
+            if not clean_user:
+                return
             acc = int(UserConfig.selectedAccount)
             mc = MessagesController.getInstance(acc)
             if not mc: return
             req = TLRPC.TL_contacts_resolveUsername()
             req.username = clean_user
             helper_ref = self
-            class Delegate(RequestDelegate):
-                def run(self, response, error):
-                    if error is None and response is not None:
-                        chats = getattr(response, "chats", None)
-                        if chats is not None and chats.size() > 0:
-                            for a in range(UserConfig.MAX_ACCOUNT_COUNT):
-                                try:
-                                    if UserConfig.getInstance(a).isClientActivated():
-                                        MessagesController.getInstance(a).putChats(chats, False)
-                                except Exception:
-                                    pass
-                            c = chats.get(0)
-                            cid = getattr(c, "id", 0)
-                            if cid > 0:
-                                helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
-            ConnectionsManager.getInstance(acc).sendRequest(req, Delegate())
+            def _on_resolved(response, error):
+                try:
+                    if helper_ref._stopped or error is not None or response is None:
+                        return
+                    chats = getattr(response, "chats", None)
+                    if chats is not None and chats.size() > 0:
+                        try:
+                            MessagesController.getInstance(acc).putChats(chats, False)
+                        except Exception:
+                            pass
+                        c = chats.get(0)
+                        cid = getattr(c, "id", 0)
+                        if cid > 0:
+                            helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
+                except Exception:
+                    pass
+            ConnectionsManager.getInstance(acc).sendRequest(req, RequestCallback(_on_resolved, acc))
         except Exception:
             pass
 
@@ -1024,7 +1085,7 @@ class AuthorChannelHelper:
                             d_chan = getattr(mc, "dialogsChannelsOnly", None)
                             if d_chan is not None and d_chan.size() > 0:
                                 dialog_lists.append(d_chan)
-                            d_all = getattr(mc, "allDialogs", None)
+                            d_all = mc.getAllDialogs() if hasattr(mc, "getAllDialogs") else getattr(mc, "allDialogs", None)
                             if d_all is not None and d_all.size() > 0:
                                 dialog_lists.append(d_all)
 
@@ -1087,25 +1148,7 @@ class AuthorChannelHelper:
                                     except Exception:
                                         pass
 
-                                try:
-                                    cur = db.queryFinalized("SELECT uid, name FROM chats WHERE LOWER(name) LIKE ?", ["%" + target + "%"])
-                                    if cur is not None:
-                                        while cur.next():
-                                            c_id = cur.longValue(0)
-                                            if c_id > 0:
-                                                if not saved_cid:
-                                                    saved_cid = int(c_id)
-                                                    self.plugin.set_setting("resolved_channel_id", saved_cid)
-                                                cur_d = db.queryFinalized("SELECT did FROM dialogs WHERE did = ?", [JLong(-c_id)])
-                                                if cur_d is not None:
-                                                    in_dlg = bool(cur_d.next())
-                                                    cur_d.dispose()
-                                                    if in_dlg:
-                                                        cur.dispose()
-                                                        return True
-                                        cur.dispose()
-                                except Exception:
-                                    pass
+                                pass
                         except Exception:
                             pass
                 except Exception:
@@ -1186,26 +1229,8 @@ class AuthorChannelHelper:
             res.extend(author_items)
             res.append(Divider())
 
-        cleaned_items = []
         if original_items:
-            skipping_info = False
-            for item in original_items:
-                item_cls = type(item).__name__
-                if item_cls == "Header":
-                    txt = str(getattr(item, "text", "") or getattr(item, "title", "") or "").lower()
-                    if "информ" in txt or "inform" in txt:
-                        skipping_info = True
-                        continue
-                    else:
-                        skipping_info = False
-                elif skipping_info and item_cls == "Divider":
-                    skipping_info = False
-                    continue
-
-                if not skipping_info:
-                    cleaned_items.append(item)
-
-        res.extend(cleaned_items)
+            res.extend(original_items)
         return res
 
     def _dismiss_active_dialog(self):
@@ -1219,7 +1244,8 @@ class AuthorChannelHelper:
     def _is_dialog_active(self) -> bool:
         try:
             if self._active_dialog is not None:
-                return bool(self._active_dialog.isShowing())
+                dlg = self._active_dialog.get_dialog() if hasattr(self._active_dialog, "get_dialog") else self._active_dialog
+                return bool(dlg is not None and dlg.isShowing())
         except Exception:
             pass
         return False
@@ -1234,7 +1260,7 @@ class AuthorChannelHelper:
     def _check_initial_subscription_flow(self):
         def flow():
             try:
-                if self.plugin.get_setting("never_show_sub_prompt", False):
+                if self._stopped or self.plugin.get_setting("never_show_sub_prompt", False):
                     return
 
                 current_ver = str(getattr(self.plugin, "__version__", globals().get("__version__", "1.0.0")) or "1.0.0")
@@ -1249,11 +1275,12 @@ class AuthorChannelHelper:
                     self.plugin.set_setting("was_subscribed", True)
                     return
 
-                self._show_subscription_prompt(current_ver)
+                if not self._stopped:
+                    self._show_subscription_prompt(current_ver)
             except Exception:
                 pass
-        from android_utils import run_on_ui_thread
-        run_on_ui_thread(flow, 1500)
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(flow, EXTERNAL_NETWORK_QUEUE, 1500)
 
     def _create_card_content(self, act, title_text, message_text):
         try:
@@ -1261,7 +1288,6 @@ class AuthorChannelHelper:
             from android.view import Gravity
             from org.telegram.messenger import AndroidUtilities
             from org.telegram.ui.ActionBar import Theme
-            from client_utils import create_sticker_drawable
 
             dp = AndroidUtilities.dp
 
@@ -1273,7 +1299,10 @@ class AuthorChannelHelper:
             sticker_drawable = None
             if self.icon_sticker:
                 try:
-                    sticker_drawable = create_sticker_drawable(self.icon_sticker, dp(120), dp(120))
+                    import client_utils as _cu
+                    _csd_fn = getattr(_cu, "create_sticker_drawable", None)
+                    if callable(_csd_fn):
+                        sticker_drawable = _csd_fn(self.icon_sticker, dp(120), dp(120))
                 except Exception:
                     pass
 
@@ -1314,7 +1343,7 @@ class AuthorChannelHelper:
     def _show_subscription_prompt(self, current_ver: str):
         def show():
             try:
-                if self._is_dialog_active(): return
+                if self._stopped or self._is_dialog_active(): return
                 from client_utils import get_last_fragment
                 frag = get_last_fragment()
                 if not frag: return
@@ -1481,10 +1510,6 @@ class Archiver(BasePlugin):
                 create_sub_fragment=_create_exceptions_sub_fragment(me, acc),
             ),
         ]
-        if hasattr(self, "_author_helper"):
-
-            return self._author_helper.prepend_settings(items)
-
         return items
 
 
