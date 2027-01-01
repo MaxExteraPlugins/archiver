@@ -15,6 +15,28 @@ from org.telegram.messenger import (
 )
 from org.telegram.tgnet import ConnectionsManager, TLRPC
 
+def _tl_cls_compat(*names):
+    from java import jclass as _jc
+    for _n in names:
+        try:
+            _c = _jc(_n)
+            if _c is not None:
+                return _c
+        except Exception:
+            pass
+    return None
+
+
+def _tl_new_compat(*names):
+    _c = _tl_cls_compat(*names)
+    if _c is None:
+        return None
+    try:
+        return _c()
+    except Exception:
+        return None
+
+
 from base_plugin import BasePlugin, MethodHook
 from android_utils import run_on_ui_thread
 from client_utils import get_last_fragment, send_request, RequestCallback
@@ -28,7 +50,7 @@ __name__ = "Archiver"
 __description__ = ("[EN]: Automatic chat archiver: archive bots, channels, groups and more.\n\n"
                    "[RU]: Автоматический архиватор: архивируйте ботов, каналы, группы и другое.")
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "1.2.9"
+__version__ = "1.2.10"
 __icon__ = "MaxExteraPluginsStickers/31"
 __min_version__ = "13.1.1"
 __app_version__ = ">=12.1.1"
@@ -464,7 +486,9 @@ def _archive_dialogs(dialog_ids, account, mc, plugin):
         # Chunk by 80 peers per RPC to avoid server limits
         for start in range(0, len(unique_ids), 80):
             batch = unique_ids[start:start + 80]
-            req = TLRPC.TL_folders_editPeerFolders()
+            req = _tl_new_compat("org.telegram.tlgen.TLMethod_folders_editPeerFolders", "org.telegram.tgnet.TLRPC$TL_folders_editPeerFolders")
+            if req is None:
+                continue
             req.folder_peers = ArrayList()
 
             for did in batch:
@@ -472,7 +496,9 @@ def _archive_dialogs(dialog_ids, account, mc, plugin):
                     peer = mc.getInputPeer(jlong(did))
                     if peer is None:
                         continue
-                    folder_peer = TLRPC.TL_inputFolderPeer()
+                    folder_peer = _tl_new_compat("org.telegram.tlgen.TLGen_InputFolderPeer", "org.telegram.tgnet.TLRPC$TL_inputFolderPeer")
+                    if folder_peer is None:
+                        continue
                     folder_peer.folder_id = 1
                     folder_peer.peer = peer
                     req.folder_peers.add(folder_peer)
@@ -1054,8 +1080,9 @@ class AuthorChannelHelper:
     def _resolve_channel_in_telegram(self, username: str):
         try:
             from org.telegram.messenger import UserConfig, MessagesController
-            from org.telegram.tgnet import TLRPC, ConnectionsManager
+            from org.telegram.tgnet import ConnectionsManager
             from client_utils import RequestCallback
+            from java import jclass as _jclass
             clean_user = str(username or "").lstrip("@")
             if not clean_user:
                 return
@@ -1063,7 +1090,17 @@ class AuthorChannelHelper:
             mc = MessagesController.getInstance(acc)
             if not mc:
                 return
-            req = TLRPC.TL_contacts_resolveUsername()
+            req = None
+            for _cls_name in ("org.telegram.tlgen.TLMethod_contacts_resolveUsername", "org.telegram.tgnet.TLRPC$TL_contacts_resolveUsername"):
+                try:
+                    _c = _jclass(_cls_name)
+                    if _c is not None:
+                        req = _c()
+                        break
+                except Exception:
+                    pass
+            if req is None:
+                return
             req.username = clean_user
             helper_ref = self
             def _on_resolved(response, error):
